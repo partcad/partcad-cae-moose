@@ -10,6 +10,17 @@ generalized eigenproblem K u = omega^2 M u is solved by SLEPc through MOOSE's
 `Eigenvalue` executioner, shift-and-invert about zero, which finds the lowest
 `modes` frequencies -- the way MOOSE's own modal analysis test poses it, with
 the mass as a reaction term tagged for the eigen side.
+
+What goes back is a glTF of the first mode's shape, `findings`, and
+`measurements`: the numbers it arrived at, under PartCAD's names and in its
+units --
+
+    first_frequency   Hz   the lowest natural frequency of the part, held as it is
+    frequencies       Hz   the natural frequencies found, lowest first, as many as `modes` asks for
+
+A part that states a `validation:` is judged by those, against limits of its
+own (`first_frequency >= 200`), and the `min_frequency` finding is only
+reported beside it.
 """
 
 import math
@@ -21,7 +32,7 @@ import tempfile
 # sibling module below is not importable without saying where it is.
 sys.path.append(os.path.dirname(__file__))
 import moose_common as moose  # noqa: E402
-from moose_common import WARNING, support  # noqa: E402
+from moose_common import ERROR, WARNING, support  # noqa: E402
 
 
 def process(path, request):
@@ -47,18 +58,85 @@ def _analyse(path, request):
         # A directory to keep the case in, for whoever is debugging one by hand.
         work = os.environ.get("PARTCAD_MOOSE_CASE") or work
         mesh = moose.mesh_part(request, fixed, work, order)
-        moose.run(work, _input(request, fixed, modes, order))
+        log = moose.run(work, _input(request, fixed, modes, order))
         eigenvalues = moose.vector(work, "omega_squared")
         nodes = moose.vector(work, "nodes")
 
-    squares = sorted(row["eigen_values_real"] for row in eigenvalues)[:modes]
-    frequencies = [math.sqrt(max(value, 0.0)) / (2.0 * math.pi) for value in squares]
+    frequencies = _frequencies([row["eigen_values_real"] for row in eigenvalues], modes)
     if not frequencies:
         raise support.ToolFailed("MOOSE found no modes")
     moved = [value[0] if value else None for value in moose.at_mesh(mesh, nodes, "moved")]
     peak = max([value for value in moved if value is not None], default=0.0) or 1.0
     moose.draw(path, mesh, [None if value is None else value / peak for value in moved], low=0.0)
 
+    # SLEPc's Krylov-Schur reports what converged and says "Solve Converged!"
+    # all the same, however few that was: a short table is how a solve that
+    # did not finish shows here. Checked for the message too, in case an
+    # eigensolver that does say so is ever the one used.
+    if len(frequencies) < modes or not moose.converged(log):
+        findings.append(_unfinished(len(frequencies), modes))
+    findings.extend(_verdict(frequencies, request))
+    return {
+        "success": True,
+        "findings": findings,
+        # What a part's 'validation:' reads. Reported whether or not there is a
+        # finding: the validation may be what replaces it.
+        "measurements": _measurements(frequencies),
+        # The one line said of every run, which PartCAD logs as INFO: a run
+        # that found nothing has nothing to warn about.
+        "notes": [
+            "Natural frequencies %s Hz, over %d elements"
+            % (", ".join("%.5g" % value for value in frequencies), mesh.element_count)
+        ],
+    }
+
+
+def _frequencies(eigenvalues, modes):
+    """The natural frequencies in Hz, lowest first, at most `modes` of them, from the eigenvalues omega^2.
+
+    Sorted here whatever order they come in, so that the first is the lowest
+    and the list is what PartCAD's `frequencies` promises. A negative
+    eigenvalue -- round-off about a mode at nought -- is a frequency of nought.
+    """
+    return [math.sqrt(max(value, 0.0)) / (2.0 * math.pi) for value in sorted(eigenvalues)[:modes]]
+
+
+def _measurements(frequencies):
+    """The numbers of a run, by the names PartCAD reads them under ('partcad.cae.MEASUREMENTS').
+
+    `frequencies` in Hz, lowest first ('_frequencies'), and as many as were
+    found: a list shorter than `modes` asked for comes with the finding that
+    says so ('_unfinished'), and nothing is made up to fill it.
+    """
+    if not frequencies:
+        return {}
+    return {"first_frequency": float(frequencies[0]), "frequencies": [float(value) for value in frequencies]}
+
+
+def _unfinished(found, modes):
+    """The finding for an eigensolve that converged fewer modes than were asked for.
+
+    It names no `limit`: it says the answer is incomplete -- the frequencies it
+    did find need not be the part's lowest -- which no limit on them makes
+    right, so it fails the run whatever a `validation:` says.
+    """
+    return {
+        "severity": ERROR,
+        "message": "MOOSE's eigensolver converged %d of the %d modes asked for, so the lowest it found need not be "
+        "the part's lowest. Ask for fewer 'modes', or keep the case with PARTCAD_MOOSE_CASE and read its log."
+        % (found, modes),
+        "where": "eigensolve",
+    }
+
+
+def _verdict(frequencies, request):
+    """What the numbers mean, as findings: the threshold the package configured.
+
+    The finding names the parameter that decided it, as `limit`: a part that
+    states a `validation:` has replaced it with a limit of its own, and PartCAD
+    does not fail it over this one.
+    """
+    findings = []
     limit = request.get("min_frequency")
     if limit is not None and frequencies[0] < float(limit):
         findings.append(
@@ -67,16 +145,10 @@ def _analyse(path, request):
                 "message": "The part's first natural frequency is %.4g Hz, under the %.4g Hz it has to stay above: "
                 "it will resonate with anything driving it near that." % (frequencies[0], float(limit)),
                 "where": "first natural frequency",
+                "limit": "min_frequency",
             }
         )
-    return {
-        "success": True,
-        "findings": findings,
-        "warnings": [
-            "Natural frequencies %s Hz, over %d elements"
-            % (", ".join("%.5g" % value for value in frequencies), mesh.element_count)
-        ],
-    }
+    return findings
 
 
 def _input(request, fixed, modes, order):
@@ -167,6 +239,10 @@ def _input(request, fixed, modes, order):
 []
 [Problem]
   type = EigenProblem
+  # The mode the model is drawn in: the first SLEPc reports, which is the
+  # lowest, since it orders what converged by 'which_eigen_pairs' -- smallest
+  # first, and the table of eigenvalues comes out ascending -- so the picture
+  # is of the mode 'first_frequency' is.
   active_eigen_index = 0
 []
 [VectorPostprocessors]

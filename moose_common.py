@@ -27,6 +27,7 @@ are joined to gmsh's mesh by.
 
 import csv
 import glob
+import math
 import os
 import platform
 import shutil
@@ -46,6 +47,24 @@ WARNING = "warning"
 INFO = "info"
 M2_PER_MM2 = 1e-6
 MM_PER_M = 1000.0
+
+# What MOOSE prints when its solve stops short of its tolerances -- the Steady
+# executioner's Newton out of iterations, or diverging -- after which 2026.09.25
+# says "Aborting as solve did not converge" and exits 1, which is how an error
+# exits too: what it printed is what tells the two apart.
+NOT_CONVERGED = "Solve Did NOT Converge!"
+
+# When an input file's CSV is written, and when what it holds is worked out.
+# 'FAILED' is what makes a solve that did not converge leave anything to read
+# and draw: without it MOOSE writes nothing past the initial state, and the
+# finding that says so would come with no picture of how far it got. What the
+# CSV holds then has to have been worked out on the way, since the end of the
+# step it would otherwise wait for never comes -- at every residual MOOSE
+# evaluates ('LINEAR'), the last of which is at the iterate Newton stopped on.
+# Not at every Newton iteration ('NONLINEAR'): that runs before the step, and
+# leaves the table one iterate behind where the solve stopped.
+WRITTEN = "TIMESTEP_END FAILED"
+SAMPLED = "LINEAR TIMESTEP_END"
 
 
 def find_moose():
@@ -88,6 +107,11 @@ def run(work, text, threads=None):
 
     MOOSE prints an error as a framed block beginning '*** ERROR ***', and that
     block is the whole of what a user needs to read.
+
+    A solve that ran and did not converge is not an error here, although MOOSE
+    exits with the same 1 for it: it is an answer that cannot be trusted, which
+    the analysis reports as a finding beside what MOOSE wrote of where it
+    stopped (see 'converged' and 'not_converged').
     """
     moose = find_moose()
     path = os.path.join(work, "case.i")
@@ -100,13 +124,37 @@ def run(work, text, threads=None):
     log = completed.stdout + completed.stderr
     with open(os.path.join(work, "log.moose"), "w") as f:
         f.write(log)
-    if completed.returncode != 0 or "*** ERROR ***" in log:
+    gave_up = completed.returncode == 1 and not converged(log)
+    if (completed.returncode != 0 and not gave_up) or "*** ERROR ***" in log:
         lines = log.splitlines()
         start = next((k for k, line in enumerate(lines) if "*** ERROR ***" in line), max(len(lines) - 25, 0))
         raise support.ToolFailed(
             "MOOSE failed (exit %d):\n%s" % (completed.returncode, "\n".join(lines[start : start + 25]))
         )
     return log
+
+
+def converged(log):
+    """Whether MOOSE's solve reached its tolerances, by what it printed (see 'NOT_CONVERGED')."""
+    return NOT_CONVERGED not in log
+
+
+def not_converged(log, advice):
+    """The finding for a solve MOOSE gave up on: what it measured is where it stopped, not an answer.
+
+    It names no `limit`: it is not one of this package's thresholds, which a
+    part's own `validation:` replaces, but a statement that the numbers such a
+    validation would be held against are not the solution -- so it fails the
+    run whatever the validation says. PETSc's reason, where MOOSE printed one,
+    goes with it, and `advice` says what to change.
+    """
+    reason = next((line.strip() for line in log.splitlines() if "did not converge due to" in line), None)
+    return {
+        "severity": ERROR,
+        "message": "MOOSE's solve did not converge%s, so what it stopped at is not a solution. %s"
+        % (" (%s)" % reason if reason else "", advice),
+        "where": "solve",
+    }
 
 
 def postprocessors(work):
@@ -135,6 +183,33 @@ def at_mesh(mesh, rows, *columns):
     points = [(row["x"], row["y"], row["z"]) for row in rows]
     at = support.match_points(mesh.coordinates, points, mesh.extent * 1e-6)
     return [tuple(rows[k][column] for column in columns) if k is not None else None for k in at]
+
+
+def mean_over(mesh, groups, value_at):
+    """The area-weighted mean of a nodal value over the named boundary groups' triangles, or None.
+
+    'value_at' gives the value at a node of 'mesh', by its index in
+    'mesh.coordinates', or None where the solver said nothing; a triangle with
+    such a corner is left out. Each triangle weighs its area and carries the
+    mean of its corners, which is the exact mean of a value linear on it -- as
+    every one on a first-order mesh is.
+    """
+    index = {int(tag): k for k, tag in enumerate(mesh.node_tags)}
+    total = area = 0.0
+    for group in groups:
+        for triangle in mesh.groups.get(group, []):
+            corners = [index[int(tag)] for tag in triangle[:3]]
+            values = [value_at(k) for k in corners]
+            if any(value is None for value in values):
+                continue
+            a, b, c = (mesh.coordinates[k] for k in corners)
+            u = [b[i] - a[i] for i in range(3)]
+            v = [c[i] - a[i] for i in range(3)]
+            normal = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+            weight = 0.5 * math.sqrt(sum(component * component for component in normal))
+            total += weight * sum(values) / 3.0
+            area += weight
+    return total / area if area > 0 else None
 
 
 def draw(path, mesh, values, low=None, high=None):

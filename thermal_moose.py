@@ -10,6 +10,17 @@ power in through them, spread over their area; `convection:` cools them by the
 surrounding fluid against `ambient_temperature`. Every other surface is
 insulated. MOOSE's heat transfer module solves it, in Celsius -- conduction and
 convection do not care where the zero is.
+
+What goes back is a glTF coloured by temperature, `findings`, and
+`measurements`: the numbers it arrived at, under PartCAD's names and in its
+units --
+
+    peak_temperature   C   the highest temperature anywhere in the part
+    min_temperature    C   the lowest temperature anywhere in the part
+
+A part that states a `validation:` is judged by those, against limits of its
+own (`peak_temperature <= 85`), and the `max_temperature` finding is only
+reported beside it.
 """
 
 import os
@@ -47,7 +58,7 @@ def _analyse(path, request):
         # A directory to keep the case in, for whoever is debugging one by hand.
         work = os.environ.get("PARTCAD_MOOSE_CASE") or work
         mesh = moose.mesh_part(request, {**held, **heated, **cooled}, work, order)
-        moose.run(
+        log = moose.run(
             work,
             _input(request, order, zip(held, held_records), zip(heated, heated_records), zip(cooled, cooled_records)),
         )
@@ -57,7 +68,52 @@ def _analyse(path, request):
     temperature = [value[0] if value else None for value in moose.at_mesh(mesh, nodes, "T")]
     moose.draw(path, mesh, temperature)
 
+    if not moose.converged(log):
+        findings.append(
+            moose.not_converged(
+                log,
+                "Conduction is linear and solved by a direct factorization, so this is the factorization failing "
+                "rather than a solve that needed longer: keep the case with PARTCAD_MOOSE_CASE and read its log.",
+            )
+        )
     hottest, coldest = extremes["hottest"], extremes["coldest"]
+    findings.extend(_verdict(hottest, request))
+    put_in = sum(float(record["heat"]) for record in heated_records)
+    return {
+        "success": True,
+        "findings": findings,
+        # What a part's 'validation:' reads. Reported whether or not there is a
+        # finding: the validation may be what replaces it.
+        "measurements": _measurements(hottest, coldest),
+        # The one line said of every run, which PartCAD logs as INFO: a run
+        # that found nothing has nothing to warn about.
+        "notes": [
+            "Temperature from %.4g C to %.4g C, %.4g W put in, over %d elements"
+            % (coldest, hottest, put_in, mesh.element_count)
+        ],
+    }
+
+
+def _measurements(hottest, coldest):
+    """The numbers of a run, by the names PartCAD reads them under ('partcad.cae.MEASUREMENTS').
+
+    Both in degrees Celsius as they come: PartCAD hands every temperature over
+    in Celsius, the input file holds and cools the part in it, and nothing in
+    a linear conduction with a convective flux proportional to a difference of
+    temperatures depends on where the zero is -- so MOOSE answers in the unit
+    it was asked in, and there is no kelvin to take away.
+    """
+    return {"peak_temperature": float(hottest), "min_temperature": float(coldest)}
+
+
+def _verdict(hottest, request):
+    """What the numbers mean, as findings: the threshold the package configured.
+
+    The finding names the parameter that decided it, as `limit`: a part that
+    states a `validation:` has replaced it with a limit of its own, and PartCAD
+    does not fail it over this one.
+    """
+    findings = []
     limit = request.get("max_temperature")
     if limit is not None and hottest > float(limit):
         findings.append(
@@ -65,17 +121,10 @@ def _analyse(path, request):
                 "severity": WARNING,
                 "message": "The part reaches %.4g C, past the %.4g C it may." % (hottest, float(limit)),
                 "where": "hottest point",
+                "limit": "max_temperature",
             }
         )
-    put_in = sum(float(record["heat"]) for record in heated_records)
-    return {
-        "success": True,
-        "findings": findings,
-        "warnings": [
-            "Temperature from %.4g C to %.4g C, %.4g W put in, over %d elements"
-            % (coldest, hottest, put_in, mesh.element_count)
-        ],
-    }
+    return findings
 
 
 def _input(request, order, held, heated, cooled):
@@ -131,11 +180,13 @@ def _input(request, order, held, heated, cooled):
     type = NodalExtremeValue
     variable = T
     value_type = max
+    execute_on = '%(sampled)s'
   []
   [coldest]
     type = NodalExtremeValue
     variable = T
     value_type = min
+    execute_on = '%(sampled)s'
   []
 []
 [VectorPostprocessors]
@@ -143,6 +194,7 @@ def _input(request, order, held, heated, cooled):
     type = NodalValueSampler
     variable = 'T'
     sort_by = id
+    execute_on = '%(sampled)s'
   []
 []
 [Executioner]
@@ -150,13 +202,19 @@ def _input(request, order, held, heated, cooled):
 %(direct)s
 []
 [Outputs]
-  csv = true
+  [csv]
+    type = CSV
+    file_base = case_out
+    execute_on = '%(written)s'
+  []
 []
 """ % {
         "family": "SECOND" if order == 2 else "FIRST",
         "conditions": "\n".join(conditions),
         "conductivity": float(request.get("conductivity", 50.0)),
         "direct": moose.DIRECT,
+        "sampled": moose.SAMPLED,
+        "written": moose.WRITTEN,
     }
 
 
