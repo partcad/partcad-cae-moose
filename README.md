@@ -42,10 +42,114 @@ simulation measured is in newtons, so write the unit: `[0, -2.7, -155.2]` would 
 place of the 9.81 m/s² along -Z that `self_weight` applies otherwise; it is never a `load`.
 
 The model is `<part>.<analysis>.glb` -- coloured by von Mises stress, by the first mode's displacement, by
-temperature, or by pressure. A measurement line goes to the log, and **findings** fail `pc qual test`: a stress
-past the yield strength (or past it divided by `safety_factor`), a displacement past `max_displacement`, a
-first natural frequency under `min_frequency`, a temperature past `max_temperature`, a flow fast enough to be
-turbulent or past `max_velocity` or short of `min_flow_rate`, and any condition whose port covers no surface.
+temperature, or by pressure. A one-line summary of the run goes to the log as a note (INFO, not a warning: a run
+that went fine has nothing to warn about), the numbers go back as **measurements** (below), and **findings**
+fail `pc qual test`: a stress past the yield strength (or past it divided by `safety_factor`), a displacement
+past `max_displacement`, a first natural frequency under `min_frequency`, a temperature past `max_temperature`,
+a flow fast enough to be turbulent or past `max_velocity` or short of `min_flow_rate`, a solve that did not
+converge, and any condition whose port covers no surface.
+
+### What `fea` measures
+
+Each analysis also answers with **measurements**: the numbers it arrived at, under the names PartCAD gives them
+and in PartCAD's units, so that a part can state its own limits beside its load instead of leaving them to this
+package's thresholds.
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `peak_von_mises` | MPa | the highest von Mises stress anywhere in the part, at the nodes it is projected to |
+| `peak_displacement` | mm | the furthest any point of the part moves |
+| `reaction` | N | the magnitude of the force the fixtures hold the part with |
+
+```yaml
+    fea:
+      loaded:
+        fix: [m3-screw]
+        load: {hook: 5 kg}
+        validation: peak_von_mises <= 120 and peak_displacement <= 0.5 and reaction >= 45
+```
+
+MOOSE works in pascals and metres; the stress is divided by 10⁶ and the displacement multiplied by 1000.
+`reaction` is the residual the stress-divergence kernels, the weight and the loads leave at the held nodes --
+saved per direction with `save_in`, the way MOOSE's own solid mechanics inputs take a reaction force -- summed
+over the nodes of every fixed port, **each node once**. MOOSE's own `NodalSum` over several boundaries counts a
+node they share once per boundary (2026.09.25 does, whatever `unique_node_execute` says), so the nodes are
+sampled and summed by id here instead. By equilibrium the sum balances what the part carries -- its loads, and
+its weight unless it is weightless -- so a lower bound on it is how a validation proves the load landed on the
+part rather than on nothing.
+
+### What `dynamic` measures
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `first_frequency` | Hz | the lowest natural frequency of the part, held as it is |
+| `frequencies` | Hz | the natural frequencies found, lowest first, as many as `modes` asks for |
+
+```yaml
+    dynamic:
+      clamped:
+        fix: [beam-root]
+        validation: first_frequency >= 200
+```
+
+Each is `ω / 2π` for an eigenvalue `ω²` SLEPc converged, sorted ascending; the model shows the mode of the
+first. SLEPc says the solve converged even when fewer modes did than were asked for, so a list shorter than
+`modes` comes with a finding that says so.
+
+### What `thermal` measures
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `peak_temperature` | C | the highest temperature anywhere in the part |
+| `min_temperature` | C | the lowest temperature anywhere in the part |
+
+```yaml
+    thermal:
+      tip-heated:
+        temperature: {beam-root: 20 C}
+        heat: {beam-tip: 1 W}
+        validation: peak_temperature <= 85
+```
+
+Both are in degrees Celsius as MOOSE solved them: PartCAD hands every temperature over in Celsius, and nothing
+in conduction or a convective flux proportional to a difference of temperatures depends on where the zero is, so
+there is no kelvin to convert from.
+
+### What `cfd` measures
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `flow_rate` | m³/s | the volume of fluid leaving through the outlets each second |
+| `peak_speed` | m/s | the highest speed of the fluid at any node of the mesh |
+| `mean_speed` | m/s | `flow_rate` over the outlets' total area |
+| `pressure_drop` | Pa | the static pressure, inlets minus outlets, each the area-weighted mean over its faces |
+| `reynolds` | | `density * abs(mean_speed) * sqrt(4 * outlet_area / pi) / viscosity` |
+
+```yaml
+    cfd:
+      poiseuille:
+        load: {pipe-inlet: 0.005 N}
+        outlet: [pipe-outlet]
+        validation: flow_rate >= 1.5e-6 and pressure_drop <= 100
+```
+
+All in SI, as the solve is. `peak_speed` is the largest at a node, which is where this finite element solver
+has the velocity. `pressure_drop` is read off the solution, area-weighted over each port's faces; with every inlet
+and outlet held at a pressure, it comes back as the difference between them.
+
+### Limits, and findings that are not one
+
+A part that states a `validation:` is judged by it in place of this package's thresholds: each finding they make
+names the parameter that decided it, as `limit` (`yield_strength`, `safety_factor`, `max_displacement`,
+`min_frequency`, `max_temperature`, `max_velocity`, `min_flow_rate`), and PartCAD does not fail a validated part
+over one. A finding that names none says the numbers cannot be trusted, and fails it all the same: a port that
+covers no surface, a flow too fast for a laminar model, a solve that did not converge, an eigensolve that found
+fewer modes than asked for.
+
+MOOSE exits with 1 when its Newton does not converge, as it does for an error; this package tells the two apart
+by what it printed ("Solve Did NOT Converge!"), reports the first as such a finding, and still returns what MOOSE
+wrote of where it stopped -- the flow's and the temperatures' measurements and model. `fea` measures nothing
+then: its stress is projected to the nodes, and the fixtures' forces summed, only once a solve is over.
 
 ### The pipeline
 
@@ -53,7 +157,8 @@ gmsh meshes the part into tetrahedra -- quadratic, with quadratic unknowns, for 
 analyses; linear for the flow -- each condition's faces a named group (PartCAD's `cae_support.mesh()`), and
 libMesh reads the groups by name. The script writes the input file, and MOOSE writes its answers as CSV: the
 extremes as postprocessors, and every node's position and values as a vector postprocessor, which is joined to
-gmsh's nodes by position for the model. No Exodus reader is needed.
+gmsh's nodes by position for the model -- and, for `fea`, the residual left at each held node, which is summed
+into `reaction`. No Exodus reader is needed.
 
 ### Measured
 
@@ -106,9 +211,14 @@ refuses to build if they disagree, and publishes `<tag>-amd64` on a push to `mai
 pytest
 ```
 
-beside an installed `partcad`. The input files, the CSV readers and the messages a machine without MOOSE gets
-are checked everywhere; the cantilever is analysed three ways and compared with its closed forms where MOOSE,
-gmsh and build123d are all present.
+beside an installed `partcad`. The input files, the CSV readers, the messages a machine without MOOSE gets, the
+measurements in PartCAD's names and units (the reaction summed once per node two fixed ports share, the
+frequencies sorted, a number the run could not work out left out), every threshold's finding naming its `limit`
+and every other finding naming none, and a solve that did not converge told from an error, are checked
+everywhere. Where MOOSE, gmsh and build123d are all present, the cantilever is analysed three ways and compared
+with its closed forms -- the reaction balancing the 100 N tip load, and the load plus the bar's weight, also
+when two fixed ports cover the same face -- the pipe's flow is checked for what its measurements must agree on,
+and a solve stopped short is checked to come back as a finding rather than as a failure.
 
 To keep a case for inspection, set `PARTCAD_MOOSE_CASE` to an empty directory before the daemon starts.
 

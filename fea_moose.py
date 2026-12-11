@@ -13,8 +13,22 @@ mass too: the `gravity:` the part states, in its own frame -- what a simulation
 found it under, `g - a` -- or 9.81 m/s^2 along -Z unless `self_weight` is off.
 MOOSE's solid mechanics module solves it, small strain, on quadratic
 tetrahedra with quadratic displacements.
+
+What goes back is a glTF coloured by von Mises stress, `findings`, and
+`measurements`: the numbers it arrived at, under PartCAD's names and in its
+units --
+
+    peak_von_mises      MPa   the highest von Mises stress anywhere in the part
+    peak_displacement   mm    the furthest any point of the part moves
+    reaction            N     the magnitude of the force the fixtures hold it with
+
+A part that states a `validation:` is judged by those, against limits of its
+own (`peak_von_mises <= 120 and reaction >= 45`), and the threshold findings
+below are only reported beside it. A part that states none passes when
+`findings` is empty, which is what `pc qual test`'s `fea` check requires of it.
 """
 
+import math
 import os
 import sys
 import tempfile
@@ -49,9 +63,27 @@ def _analyse(path, request):
         # A directory to keep the case in, for whoever is debugging one by hand.
         work = os.environ.get("PARTCAD_MOOSE_CASE") or work
         mesh = moose.mesh_part(request, {**fixed, **loaded}, work, order)
-        moose.run(work, _input(request, fixed, loaded, loaded_records, order))
+        log = moose.run(work, _input(request, fixed, loaded, loaded_records, order))
+        if not moose.converged(log):
+            # Linear elasticity solved by a direct factorization converges in
+            # one Newton step or not at all, so this is the factorization
+            # failing, and there is nothing of where it stopped to show: the
+            # stress is projected to the nodes and the fixtures' forces summed
+            # once a step is over, and a failed one never is. So the part is
+            # drawn with no field and nothing is measured, rather than noughts
+            # said as numbers -- and the finding fails the run.
+            moose.draw(path, mesh, [None] * len(mesh.node_tags))
+            findings.append(
+                moose.not_converged(
+                    log,
+                    "Linear elasticity is solved by a direct factorization, so this is the factorization failing "
+                    "rather than a solve that needed longer: keep the case with PARTCAD_MOOSE_CASE and read its log.",
+                )
+            )
+            return {"success": True, "findings": findings, "measurements": {}}
         extremes = moose.postprocessors(work)
         nodes = moose.vector(work, "nodes")
+        held = moose.vector(work, "held")
 
     # At the nodes, projected from the elements, which is where the other
     # implementations report it too: an element's own value is the average over
@@ -65,8 +97,52 @@ def _analyse(path, request):
     return {
         "success": True,
         "findings": findings,
-        "warnings": [_summary(peak_stress, peak_displacement, mesh.element_count, request)],
+        # What a part's 'validation:' reads, in PartCAD's units: the stress in
+        # MPa, as the summary says it, rather than the Pa the input works in.
+        # A PartCAD older than the one that reads it leaves it unread.
+        "measurements": _measurements(peak_stress, peak_displacement, _reaction(held)),
+        # Reported whether or not there is a finding: "it passed, at 62% of
+        # yield" and "it passed, at 3%" are different answers. A note rather
+        # than a warning, which PartCAD logs as INFO: a run that found nothing
+        # has nothing to warn about.
+        "notes": [_summary(peak_stress, peak_displacement, mesh.element_count, request)],
     }
+
+
+def _measurements(peak_stress, peak_displacement, reaction):
+    """The numbers of a run, by the names PartCAD reads them under ('partcad.cae.MEASUREMENTS').
+
+    `peak_stress` in Pa, `peak_displacement` in mm (the caller has taken it
+    from MOOSE's metres), `reaction` the force the fixtures hold the part with
+    as a vector in newtons, or None where MOOSE wrote none -- which leaves
+    `reaction` out rather than said as nought. PartCAD's units are N, mm and
+    MPa, one consistent set: a newton per square millimetre is a megapascal.
+    """
+    measured = {"peak_von_mises": float(peak_stress) / 1e6, "peak_displacement": float(peak_displacement)}
+    if reaction is not None:
+        measured["reaction"] = math.sqrt(sum(float(component) ** 2 for component in reaction))
+    return measured
+
+
+def _reaction(held):
+    """The force the fixtures hold the part with, as `[x, y, z]` newtons in the part's frame, or None.
+
+    `held` is the `held` table (see '_input'): what every kernel and load left
+    of the residual at each held node, per direction. Held still, a node's
+    residual is not driven to nought, and what is left of it is the force the
+    fixture has to put there -- so the sum balances what the part carries, its
+    loads and its weight, which is what makes `reaction` worth stating a floor
+    for: a load that landed on nothing is a reaction that comes back short.
+
+    Summed here, once per node by its id, because MOOSE does not: a node two
+    fixed ports share is a row of the table per boundary it is on, and MOOSE's
+    own `NodalSum` over the same boundaries adds it once per boundary too,
+    `unique_node_execute` or not -- which is what 2026.09.25 does.
+    """
+    once = {int(row["id"]): row for row in held}
+    if not once:
+        return None
+    return [sum(row["force_%s" % axis] for row in once.values()) for axis in "xyz"]
 
 
 def _input(request, fixed, loaded, loaded_records, order):
@@ -80,18 +156,28 @@ def _input(request, fixed, loaded, loaded_records, order):
     )
     # A force on the port, spread over the area it covers: a traction, so a
     # finer mesh does not load the part harder -- one condition per direction it
-    # has a component along.
+    # has a component along. Each one's share of the residual is saved too (see
+    # 'forces' below): a loaded port touching a fixed one puts some of its load
+    # straight into the fixture.
     pulled = "\n".join(
-        "  [pull_%s_%s]\n    type = NeumannBC\n    variable = disp_%s\n    value = %.10g\n    boundary = '%s'\n  []"
-        % (name, axis, axis, value / (float(record["area"]) * moose.M2_PER_MM2), name)
+        "  [pull_%s_%s]\n    type = NeumannBC\n    variable = disp_%s\n    value = %.10g\n    boundary = '%s'\n"
+        "    save_in = force_%s\n  []"
+        % (name, axis, axis, value / (float(record["area"]) * moose.M2_PER_MM2), name, axis)
         for name, record in zip(loaded, loaded_records)
         for axis, value in zip("xyz", _force_of(record))
         if value != 0.0
     )
     weight = "\n".join(
-        "  [weight_%s]\n    type = Gravity\n    variable = disp_%s\n    value = %.10g\n  []" % (axis, axis, value)
+        "  [weight_%s]\n    type = Gravity\n    variable = disp_%s\n    value = %.10g\n    save_in = force_%s\n  []"
+        % (axis, axis, value, axis)
         for axis, value in zip("xyz", gravity)
     )
+    # The residual each kernel and load leaves at a node, saved per direction
+    # in a variable of the displacements' own kind (MOOSE requires it). At a
+    # free node they cancel; at a held one what is left is what the fixture
+    # holds it with -- the stress the elements around it carry, less the share
+    # of the weight and the load that lands on the node itself.
+    forces = "\n".join("  [force_%s]\n    order = %s\n  []" % (axis, family) for axis in "xyz")
     return """
 [Mesh]
   [file]
@@ -121,6 +207,7 @@ def _input(request, fixed, loaded, loaded_records, order):
     # projection to the nodes keeps the peak at a clamp instead of averaging
     # it away.
     material_output_order = FIRST
+    save_in = 'force_x force_y force_z'
   []
 []
 [Kernels]
@@ -131,6 +218,7 @@ def _input(request, fixed, loaded, loaded_records, order):
   []
   [stress]
   []
+%(forces)s
 []
 [AuxKernels]
   [moved]
@@ -186,6 +274,13 @@ def _input(request, fixed, loaded, loaded_records, order):
     sort_by = id
     execute_on = final
   []
+  [held]
+    # The residuals left at the held nodes, summed by '_reaction'.
+    type = NodalValueSampler
+    variable = 'force_x force_y force_z'
+    boundary = %(fixed)s
+    sort_by = id
+  []
 []
 [Executioner]
   type = Steady
@@ -203,6 +298,8 @@ def _input(request, fixed, loaded, loaded_records, order):
         "weight": weight,
         "held": held,
         "pulled": pulled,
+        "forces": forces,
+        "fixed": moose.names(fixed),
         "youngs": float(request.get("youngs_modulus", 2.1e11)),
         "poisson": float(request.get("poissons_ratio", 0.30)),
         "density": density,
@@ -281,7 +378,14 @@ def _top(request):
 
 
 def _verdict(peak_stress, peak_displacement, request):
-    """What the numbers mean, as findings: the thresholds the package configured."""
+    """What the numbers mean, as findings: the thresholds the package configured.
+
+    Each finding names the one that decided it, as `limit`: a part that states
+    a `validation:` has replaced these with limits of its own, and PartCAD does
+    not fail it over one of them. A finding that names none -- a port that
+    covers no surface, a solve that did not converge -- says the numbers cannot
+    be trusted, and fails it all the same.
+    """
     findings = []
     yield_strength = float(request.get("yield_strength", 2.5e8))
     safety_factor = float(request.get("safety_factor", 1.5))
@@ -293,6 +397,7 @@ def _verdict(peak_stress, peak_displacement, request):
                 "message": "The part yields under this load: peak stress %.3g MPa against a yield strength of %.3g MPa."
                 % (peak_stress / 1e6, yield_strength / 1e6),
                 "where": "peak von Mises stress",
+                "limit": "yield_strength",
             }
         )
     elif peak_stress > allowable:
@@ -302,6 +407,7 @@ def _verdict(peak_stress, peak_displacement, request):
                 "message": "The part does not reach the safety factor of %.2f: peak stress %.3g MPa against an "
                 "allowable %.3g MPa." % (safety_factor, peak_stress / 1e6, allowable / 1e6),
                 "where": "peak von Mises stress",
+                "limit": "safety_factor",
             }
         )
     limit = request.get("max_displacement")
@@ -312,6 +418,7 @@ def _verdict(peak_stress, peak_displacement, request):
                 "message": "The part moves %.3g mm under this load, past the %.3g mm it is allowed."
                 % (peak_displacement, float(limit)),
                 "where": "peak displacement",
+                "limit": "max_displacement",
             }
         )
     return findings
